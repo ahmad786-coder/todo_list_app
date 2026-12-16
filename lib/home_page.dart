@@ -1,333 +1,443 @@
+import 'package:flutter/material.dart';
+import 'package:task_master/constants/category_ui.dart';
 import 'package:task_master/constants/colors.dart';
 import 'package:task_master/constants/responsive.dart';
+import 'package:task_master/logic/task_query.dart';
 import 'package:task_master/models/todo.dart';
 import 'package:task_master/profile_page.dart';
+import 'package:task_master/services/todo_storage.dart';
+import 'package:task_master/widgets/empty_state.dart';
 import 'package:task_master/widgets/profile_icon.dart';
-import 'package:task_master/widgets/to_do_list_item.dart';
-import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'package:task_master/widgets/stats_header.dart';
+import 'package:task_master/widgets/task_form.dart';
+import 'package:task_master/widgets/task_tile.dart';
 
+/// Main screen: stats header, search, status/category filters, sorting,
+/// and the task list (add / edit / toggle / swipe-to-delete with undo).
+/// Every change is persisted immediately via [TodoStorage].
 class HomePage extends StatefulWidget {
-  final void Function(bool) onThemeToggle;
-  final bool isDarkMode;
-
   const HomePage({
     super.key,
     required this.onThemeToggle,
     required this.isDarkMode,
+    this.storage = const TodoStorage(),
   });
+
+  final ValueChanged<bool> onThemeToggle;
+  final bool isDarkMode;
+  final TodoStorage storage;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage>
-    with SingleTickerProviderStateMixin {
-  final todoList = ToDo.todoList();
-  bool _showAddTodo = false;
-  List<ToDo> foundTodo = [];
+class _HomePageState extends State<HomePage> {
+  List<Todo> _tasks = <Todo>[];
+  bool _loading = true;
 
-  late AnimationController _pulseController;
-  late Animation<double> _pulseAnimation;
+  final TextEditingController _searchController = TextEditingController();
+  String _search = '';
+  StatusFilter _statusFilter = StatusFilter.all;
+  TaskCategory? _categoryFilter;
+  SortOption _sort = SortOption.newest;
 
   @override
   void initState() {
     super.initState();
-    foundTodo = todoList;
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 2),
-    );
-    _pulseAnimation = Tween<double>(begin: 0.95, end: 1.05).animate(
-      CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
-    );
-    _pulseController.repeat(reverse: true);
-  }
-
-  final TextEditingController _searchController = TextEditingController();
-  final TextEditingController _todoController = TextEditingController();
-
-  void _navigateToProfile(BuildContext context) {
-    Navigator.push(
-      context,
-      PageRouteBuilder(
-        pageBuilder: (context, animation, secondaryAnimation) =>
-            const ProfilePage(),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) {
-          return FadeTransition(
-            opacity: animation,
-            child: SlideTransition(
-              position:
-                  Tween<Offset>(
-                    begin: const Offset(0, 0.3),
-                    end: Offset.zero,
-                  ).animate(
-                    CurvedAnimation(
-                      parent: animation,
-                      curve: Curves.easeOutCubic,
-                    ),
-                  ),
-              child: child,
-            ),
-          );
-        },
-        transitionDuration: const Duration(milliseconds: 400),
-      ),
-    );
-  }
-
-  void _todoHandleChange(ToDo todo) {
-    setState(() {
-      todo.isDone = !todo.isDone;
-    });
-  }
-
-  void _todoHandleDelete(String id) {
-    setState(() {
-      todoList.removeWhere((item) => item.id == id);
-      foundTodo = todoList;
-    });
-  }
-
-  void _addTodoItem(String text) {
-    if (text.trim().isEmpty) return;
-
-    setState(() {
-      todoList.add(
-        ToDo(
-          id: DateTime.now().millisecondsSinceEpoch.toString(),
-          todoText: text,
-        ),
-      );
-      foundTodo = todoList;
-      _todoController.clear();
-      _showAddTodo = false;
-    });
-  }
-
-  Widget searchBox() {
-    final theme = Theme.of(context);
-    return TextField(
-      onChanged: (value) {
-        _runFilter(value);
-      },
-      controller: _searchController,
-      decoration: InputDecoration(
-        focusColor: tDRed,
-        hoverColor: Colors.white30,
-        filled: true,
-        fillColor: theme.cardColor,
-        prefixIcon: Icon(Icons.search, color: theme.colorScheme.onSurface),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(30)),
-        hintText: "Search",
-        hintStyle: TextStyle(color: tDGray),
-        contentPadding: EdgeInsets.symmetric(
-          vertical: hp(1, context),
-          horizontal: wp(4, context),
-        ),
-        isDense: true,
-      ),
-    );
-  }
-
-  void _runFilter(String keyword) {
-    List<ToDo> results = [];
-
-    if (keyword.isEmpty) {
-      results = todoList;
-    } else {
-      results = todoList.where((item) {
-        return item.todoText!.toLowerCase().contains(keyword.toLowerCase());
-      }).toList();
-    }
-
-    setState(() {
-      foundTodo = results;
-    });
+    _loadTasks();
   }
 
   @override
   void dispose() {
-    _pulseController.dispose();
     _searchController.dispose();
-    _todoController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadTasks() async {
+    final stored = await widget.storage.loadTasks();
+    if (!mounted) return;
+    setState(() {
+      // null = first launch ever -> seed sample tasks and persist them.
+      _tasks = stored ?? Todo.seedTasks(DateTime.now());
+      _loading = false;
+    });
+    if (stored == null) {
+      await widget.storage.saveTasks(_tasks);
+    }
+  }
+
+  Future<void> _persist() => widget.storage.saveTasks(_tasks);
+
+  List<Todo> get _visibleTasks => applyTaskQuery(
+        tasks: _tasks,
+        search: _search,
+        status: _statusFilter,
+        category: _categoryFilter,
+        sort: _sort,
+      );
+
+  bool get _hasActiveFilters =>
+      _search.trim().isNotEmpty ||
+      _statusFilter != StatusFilter.all ||
+      _categoryFilter != null;
+
+  void _clearFilters() {
+    setState(() {
+      _search = '';
+      _searchController.clear();
+      _statusFilter = StatusFilter.all;
+      _categoryFilter = null;
+    });
+  }
+
+  Future<void> _addTask() async {
+    final created = await TaskForm.show(context);
+    if (created == null || !mounted) return;
+    setState(() => _tasks = <Todo>[created, ..._tasks]);
+    await _persist();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Added "${created.title}"')),
+    );
+  }
+
+  Future<void> _editTask(Todo task) async {
+    final updated = await TaskForm.show(context, existing: task);
+    if (updated == null || !mounted) return;
+    setState(() {
+      _tasks = _tasks.map((t) => t.id == updated.id ? updated : t).toList();
+    });
+    await _persist();
+  }
+
+  Future<void> _toggleTask(Todo task, bool isDone) async {
+    setState(() {
+      _tasks = _tasks
+          .map((t) => t.id == task.id ? t.copyWith(isDone: isDone) : t)
+          .toList();
+    });
+    await _persist();
+  }
+
+  /// Swipe-to-delete with an Undo action that restores the task at its
+  /// original position.
+  Future<void> _deleteTask(Todo task) async {
+    final index = _tasks.indexWhere((t) => t.id == task.id);
+    if (index < 0) return;
+    setState(() => _tasks = List<Todo>.of(_tasks)..removeAt(index));
+    await _persist();
+    if (!mounted) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Deleted "${task.title}"'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () async {
+            setState(() {
+              final restored = List<Todo>.of(_tasks);
+              restored.insert(
+                index.clamp(0, restored.length),
+                task,
+              );
+              _tasks = restored;
+            });
+            await _persist();
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _clearCompleted() async {
+    final completed = _tasks.where((t) => t.isDone).length;
+    if (completed == 0) return;
+    setState(() => _tasks = _tasks.where((t) => !t.isDone).toList());
+    await _persist();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Cleared $completed completed task(s)')),
+    );
+  }
+
+  void _navigateToProfile() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => ProfilePage(
+          stats: computeStats(_tasks),
+          isDarkMode: widget.isDarkMode,
+          onThemeToggle: widget.onThemeToggle,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final stats = computeStats(_tasks);
+    final visible = _visibleTasks;
+
     return Scaffold(
-      backgroundColor: theme.scaffoldBackgroundColor,
-      appBar: _buildAppBar(),
-      drawer: _buildDrawer(context),
-      body: Container(
-        padding: EdgeInsets.symmetric(
-          horizontal: wp(4, context),
-          vertical: hp(1.2, context),
+      appBar: AppBar(
+        leading: Builder(
+          builder: (context) => IconButton(
+            icon: const Icon(Icons.menu),
+            tooltip: 'Menu',
+            onPressed: () => Scaffold.of(context).openDrawer(),
+          ),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            searchBox(),
-            Expanded(
-              child: ListView(
-                children: [
-                  Container(
-                    margin: EdgeInsets.only(
-                      top: hp(3.5, context),
-                      bottom: hp(1.2, context),
+        title: const Text(
+          'Task Master',
+          style: TextStyle(fontWeight: FontWeight.w700),
+        ),
+        actions: [
+          IconButton(
+            tooltip: widget.isDarkMode ? 'Light mode' : 'Dark mode',
+            icon: Icon(
+              widget.isDarkMode
+                  ? Icons.light_mode_outlined
+                  : Icons.dark_mode_outlined,
+            ),
+            onPressed: () => widget.onThemeToggle(!widget.isDarkMode),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'More options',
+            onSelected: (value) {
+              if (value == 'clearCompleted') _clearCompleted();
+            },
+            itemBuilder: (context) => [
+              PopupMenuItem<String>(
+                value: 'clearCompleted',
+                enabled: stats.done > 0,
+                child: const Row(
+                  children: [
+                    Icon(Icons.cleaning_services_outlined, size: 18),
+                    SizedBox(width: 8),
+                    Text('Clear completed'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: ProfileIcon(
+              size: 36,
+              hero: true,
+              onTap: _navigateToProfile,
+            ),
+          ),
+        ],
+      ),
+      drawer: _buildDrawer(context),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: _addTask,
+        icon: const Icon(Icons.add),
+        label: const Text('New task'),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : SafeArea(
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: wp(4, context)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 8),
+                    StatsHeader(stats: stats),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: _searchController,
+                      onChanged: (value) =>
+                          setState(() => _search = value),
+                      decoration: InputDecoration(
+                        hintText: 'Search tasks…',
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _search.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'Clear search',
+                                icon: const Icon(Icons.clear),
+                                onPressed: () {
+                                  _searchController.clear();
+                                  setState(() => _search = '');
+                                },
+                              ),
+                      ),
                     ),
-                    child: Row(
+                    const SizedBox(height: 12),
+                    _buildFilterBar(),
+                    const SizedBox(height: 12),
+                    Row(
                       children: [
                         Text(
                           "All To-Do's",
-                          style: GoogleFonts.mogra(
-                            fontSize: sp(32, context),
-                            fontWeight: FontWeight.w500,
-                            color: theme.colorScheme.onSurface,
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '(${visible.length})',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
                           ),
                         ),
                         const Spacer(),
-                        IconButton(
-                          onPressed: () {
-                            setState(() {
-                              _showAddTodo = !_showAddTodo;
-                            });
-                          },
-                          icon: AnimatedScale(
-                            scale: _showAddTodo ? 1.5 : 1.0,
-                            duration: const Duration(milliseconds: 300),
-                            curve: Curves.easeInOut,
-                            child: AnimatedRotation(
-                              turns: _showAddTodo ? 0.125 : 0.0,
-                              duration: const Duration(milliseconds: 300),
-                              curve: Curves.easeInOut,
-                              child: Icon(
-                                _showAddTodo ? Icons.close : Icons.add,
-                                color: tdgreen,
-                                size: sp(28, context),
+                        PopupMenuButton<SortOption>(
+                          tooltip: 'Sort tasks',
+                          initialValue: _sort,
+                          onSelected: (option) =>
+                              setState(() => _sort = option),
+                          itemBuilder: (context) => [
+                            for (final option in SortOption.values)
+                              PopupMenuItem<SortOption>(
+                                value: option,
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      option == _sort
+                                          ? Icons.check
+                                          : Icons.sort,
+                                      size: 18,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(option.label),
+                                  ],
+                                ),
                               ),
-                            ),
+                          ],
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.sort, size: 18),
+                              const SizedBox(width: 4),
+                              Text(_sort.label),
+                            ],
                           ),
                         ),
                       ],
                     ),
-                  ),
-
-                  AnimatedSize(
-                    duration: const Duration(milliseconds: 300),
-                    curve: Curves.easeInOut,
-                    child: _showAddTodo
-                        ? Padding(
-                            padding: EdgeInsets.only(bottom: hp(2.5, context)),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: theme.cardColor,
-                                      borderRadius: BorderRadius.circular(10),
-                                      boxShadow: const [
-                                        BoxShadow(
-                                          color: Colors.black12,
-                                          blurRadius: 10,
-                                        ),
-                                      ],
-                                    ),
-                                    child: TextField(
-                                      controller: _todoController,
-                                      decoration: const InputDecoration(
-                                        hintText: "Add a new To-Do item",
-                                        border: InputBorder.none,
-                                      ),
-                                      onSubmitted: _addTodoItem,
-                                    ),
-                                  ),
-                                ),
-                                SizedBox(width: wp(2.5, context)),
-                                ElevatedButton(
-                                  onPressed: () {
-                                    _addTodoItem(_todoController.text);
-                                  },
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: tdgreen,
-                                    minimumSize: Size(
-                                      wp(12, context),
-                                      wp(12, context),
-                                    ),
-                                  ),
-                                  child: const Icon(
-                                    Icons.add,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          )
-                        : const SizedBox.shrink(),
-                  ),
-
-                  for (var i = 0; i < foundTodo.length; i++)
-                    _buildAnimatedTodoItem(foundTodo[i], i),
-                ],
+                    const SizedBox(height: 10),
+                    Expanded(child: _buildTaskList(visible)),
+                  ],
+                ),
               ),
             ),
-          ],
-        ),
-      ),
     );
   }
 
-  Widget _buildAnimatedTodoItem(ToDo todo, int index) {
-    return TweenAnimationBuilder<double>(
-      key: ValueKey(todo.id),
-      tween: Tween(begin: 0.0, end: 1.0),
-      duration: Duration(milliseconds: 300 + index * 50),
-      curve: Curves.easeOut,
-      builder: (context, value, child) {
-        return Opacity(
-          opacity: value,
-          child: Transform.translate(
-            offset: Offset(0, 20 * (1 - value)),
-            child: child,
+  Widget _buildFilterBar() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final status in StatusFilter.values)
+              ChoiceChip(
+                label: Text(status.label),
+                selected: _statusFilter == status,
+                onSelected: (_) => setState(() => _statusFilter = status),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: const Text('All categories'),
+                selected: _categoryFilter == null,
+                onSelected: (_) =>
+                    setState(() => _categoryFilter = null),
+              ),
+              const SizedBox(width: 8),
+              for (final category in TaskCategory.values) ...[
+                ChoiceChip(
+                  avatar: Icon(category.icon, size: 16),
+                  label: Text(category.label),
+                  selected: _categoryFilter == category,
+                  onSelected: (selected) => setState(
+                    () => _categoryFilter = selected ? category : null,
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTaskList(List<Todo> visible) {
+    if (_tasks.isEmpty) {
+      return EmptyState(
+        icon: Icons.task_alt,
+        title: 'No tasks yet',
+        message: 'Your list is empty. Add your first task and '
+            'start getting things done.',
+        actionLabel: 'Add your first task',
+        onAction: _addTask,
+      );
+    }
+    if (visible.isEmpty) {
+      return EmptyState(
+        icon: Icons.search_off,
+        title: 'Nothing matches',
+        message: _hasActiveFilters
+            ? 'No tasks match your search and filters. '
+                'Try a different search or clear the filters.'
+            : 'No tasks to show here.',
+        actionLabel: _hasActiveFilters ? 'Clear filters' : null,
+        onAction: _hasActiveFilters ? _clearFilters : null,
+      );
+    }
+
+    return ListView.builder(
+      padding: const EdgeInsets.only(bottom: 88),
+      itemCount: visible.length,
+      itemBuilder: (context, index) {
+        final task = visible[index];
+        return Dismissible(
+          key: ValueKey<String>(task.id),
+          direction: DismissDirection.endToStart,
+          onDismissed: (_) => _deleteTask(task),
+          background: Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            decoration: BoxDecoration(
+              color: overdueColor,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            alignment: Alignment.centerRight,
+            padding: const EdgeInsets.only(right: 20),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.delete_outline, color: Colors.white),
+                SizedBox(width: 6),
+                Text(
+                  'Delete',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          child: TaskTile(
+            task: task,
+            onToggle: (isDone) => _toggleTask(task, isDone),
+            onEdit: () => _editTask(task),
           ),
         );
       },
-      child: ToDoListitem(
-        toDo: todo,
-        ontodochanged: _todoHandleChange,
-        ondeleteitem: _todoHandleDelete,
-      ),
-    );
-  }
-
-  AppBar _buildAppBar() {
-    final theme = Theme.of(context);
-    return AppBar(
-      elevation: 2,
-      shadowColor: theme.scaffoldBackgroundColor,
-      leading: Builder(
-        builder: (context) => IconButton(
-          icon: const Icon(Icons.menu),
-          onPressed: () => Scaffold.of(context).openDrawer(),
-        ),
-      ),
-      title: Row(
-        children: [
-          const Spacer(),
-          ProfileIcon(
-            size: wp(8, context),
-            hero: true,
-            pulseAnimation: _pulseAnimation,
-            onTap: () => _navigateToProfile(context),
-          ),
-        ],
-      ),
-      backgroundColor: theme.scaffoldBackgroundColor,
     );
   }
 
@@ -342,39 +452,61 @@ class _HomePageState extends State<HomePage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ProfileIcon(size: wp(15, context)),
+                const ProfileIcon(size: 56),
                 const SizedBox(height: 10),
                 Text(
-                  "To-Do App",
-                  style: TextStyle(
-                    fontSize: sp(22, context),
-                    fontWeight: FontWeight.bold,
-                    color: theme.colorScheme.onSurface,
+                  'Task Master',
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  'Stay organised, get things done.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
               ],
             ),
           ),
           ListTile(
-            leading: const Icon(Icons.home),
-            title: const Text("Home"),
-            onTap: () => Navigator.pop(context),
+            leading: const Icon(Icons.home_outlined),
+            title: const Text('Home'),
+            onTap: () => Navigator.of(context).pop(),
           ),
           ListTile(
-            leading: const Icon(Icons.person),
-            title: const Text("Profile"),
+            leading: const Icon(Icons.person_outline),
+            title: const Text('Profile'),
             onTap: () {
-              Navigator.pop(context);
-              _navigateToProfile(context);
+              Navigator.of(context).pop();
+              _navigateToProfile();
             },
           ),
           SwitchListTile(
             secondary: Icon(
-              widget.isDarkMode ? Icons.dark_mode : Icons.light_mode,
+              widget.isDarkMode
+                  ? Icons.dark_mode_outlined
+                  : Icons.light_mode_outlined,
             ),
-            title: Text(widget.isDarkMode ? "Dark Mode" : "Light Mode"),
+            title: Text(widget.isDarkMode ? 'Dark mode' : 'Light mode'),
             value: widget.isDarkMode,
             onChanged: widget.onThemeToggle,
+          ),
+          const Divider(),
+          ListTile(
+            leading: const Icon(Icons.info_outline),
+            title: const Text('About'),
+            onTap: () {
+              Navigator.of(context).pop();
+              showAboutDialog(
+                context: context,
+                applicationName: 'Task Master',
+                applicationVersion: '1.1.0',
+                applicationLegalese:
+                    'A professional to-do app built with Flutter. '
+                    'Tasks are stored locally on your device.',
+              );
+            },
           ),
         ],
       ),
